@@ -48,11 +48,12 @@ temp_dir = tempfile.TemporaryDirectory()
 csv_path = Path(temp_dir.name) / "people.csv"
 with csv_path.open("w") as csv_file:
     for row_number in range(0, n_rows, chunk_size):
+        batch_size = min(chunk_size, n_rows - row_number)
         pl.DataFrame(
             {
-                "state": rng.choice(states, chunk_size),
-                "age": rng.integers(18, 90, chunk_size),
-                "income": rng.integers(0, 200_000, chunk_size),
+                "state": rng.choice(states, batch_size),
+                "age": rng.integers(18, 90, batch_size),
+                "income": rng.integers(0, 200_000, batch_size),
             }
         ).write_csv(csv_file, include_header=row_number == 0)
 
@@ -66,7 +67,9 @@ print(f"{csv_path.stat().st_size / 2**20:.0f} MB on disk")
 #
 # The margins describe what we know about the data without looking at it.
 # `max_length` says the table has at most 3 million rows, in total and in each state.
-# `invariant="keys"` says the list of states is public, so it doesn't need to be protected.
+# We know which four states to report. We don't assume that all four occur in the file.
+# To try a file with only California and New York, use `rng.choice(states[:2], batch_size)`
+# above and leave the public list unchanged.
 
 context = dp.Context.compositor(
     data=pl.scan_csv(csv_path),
@@ -75,7 +78,7 @@ context = dp.Context.compositor(
     split_evenly_over=1,
     margins=[
         dp.polars.Margin(by=[], max_length=n_rows),
-        dp.polars.Margin(by=["state"], invariant="keys", max_length=n_rows),
+        dp.polars.Margin(by=["state"], max_length=n_rows),
     ],
 )
 
@@ -101,7 +104,9 @@ context = dp.Context.compositor(
 #   and shuffle the output once you have collected it, as the
 #   `lazy()` docs [suggest](https://docs.opendp.org/en/stable/api/python/opendp.extras.polars.html#opendp.extras.polars.OnceFrame.lazy).
 #
-# Each release below is a count and a mean income for each state.
+# `.with_keys()` gives us a noisy count and mean income for every state on the list,
+# even if no one from that state appears in the file. A noisy mean can be unreliable
+# for a small group, and an empty group has no underlying mean.
 # `fill_null(0)` is needed because OpenDP can't know that the file has no missing values.
 
 # +
@@ -117,6 +122,7 @@ def release_plan():
             dp.len(signed=True),
             pl.col("income").fill_null(0).dp.mean((0, 200_000)),
         )
+        .with_keys(pl.LazyFrame({"state": states}))
     )
     return query.release().lazy()
 
@@ -148,7 +154,8 @@ def physical_steps(plan):
 physical_steps(plan)
 # -
 
-# Every step here runs in the streaming engine.
+# The streaming engine reads the CSV in batches (`multi-scan[csv]`).
+# The `in-memory-source` is the four-row table of public state names.
 # When a step isn't supported, Polars falls back quietly, without a warning.
 # The query still gives the right answer, but it may use more memory than you expect.
 #
@@ -195,8 +202,8 @@ in_memory = timed_collect(plan, "in-memory")
 
 # The in-memory engine starts from the streaming peak,
 # so the difference between its two numbers is the least it needed beyond what streaming used.
-# When we ran this, streaming raised the peak by about 90 MB,
-# and the in-memory engine raised it by over 200 MB more.
+# In one run with OpenDP 0.16.0 and Polars 1.36.1, streaming raised the peak
+# by 68 MB and the in-memory collection added another 177 MB.
 # Your numbers will be different, and streaming may also be faster.
 #
 # The gap grows with the size of the file:
@@ -221,5 +228,5 @@ temp_dir.cleanup()
 #   and shuffle the output before inspecting it.
 # - Check the plan with `show_graph(engine="streaming", plan_stage="physical")` to see whether anything falls back to memory.
 # - Counts, sums, means and grouping stream well.
-#   Here the in-memory engine needed 2.5 to 3.2 times as much extra memory.
+#   Check the plan for the public keys as well as the input file.
 # - For in-memory quantiles, use `query.release().collect()` directly, without `.lazy()`.
