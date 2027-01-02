@@ -26,14 +26,21 @@ n = 1_000
 rng = random.Random(42)
 first = [rng.randint(0, 10) for _ in range(n)]
 second = [min(10, max(0, x + rng.randint(-3, 3))) for x in first]
-scores = pl.DataFrame({"first": first, "second": second})
+raw_scores = pl.DataFrame(
+    {"first": first, "second": second}, schema={"first": pl.UInt8, "second": pl.UInt8}
+)
 # -
 
 # ## Release five sums together
 #
-# Clip each score before multiplying. Subtracting the public midpoint leaves
-# covariance unchanged and shrinks the range of the products. Each centered
-# score lies in [-5, 5], its square in [0, 25], and the product in [-25, 25].
+# The raw scores fit in an unsigned byte, but the centered scores do not.
+# For example, subtracting 5 from 0 should give -5. In a UInt8 column,
+# Polars gives 251 instead. Clip the scores to the quiz range and convert
+# them to signed integers before creating the context.
+#
+# Subtracting the public midpoint preserves covariance and shrinks the
+# range of the products. Each centered score lies in [-5, 5], its square
+# in [0, 25], and the product in [-25, 25].
 #
 # Replacing one person's pair can change both scores in one row. The row
 # limit comes from the public class size. Choose the privacy budget for your
@@ -41,6 +48,7 @@ scores = pl.DataFrame({"first": first, "second": second})
 # `summarize()` previews the noise scales. Only `release()` spends the budget.
 
 # +
+scores = raw_scores.select(pl.col("first", "second").clip(0, 10).cast(pl.Int64))
 context = dp.Context.compositor(
     data=scores.lazy(),
     privacy_unit=dp.unit_of(changes=1),
@@ -48,8 +56,8 @@ context = dp.Context.compositor(
     margins=[dp.polars.Margin(max_length=n)],
     split_evenly_over=1,
 )
-x = pl.col("first").clip(0, 10) - 5
-y = pl.col("second").clip(0, 10) - 5
+x = pl.col("first") - 5
+y = pl.col("second") - 5
 query = context.query().select(
     sx=x.dp.sum((-5, 5)),
     sy=y.dp.sum((-5, 5)),
