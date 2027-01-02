@@ -32,7 +32,50 @@ import opendp.prelude as dp
 dp.enable_features("contrib")
 # -
 
-# ## Calibrate and measure
+# ## Plan a single release
+#
+# Suppose we fix epsilon at 0.5 and want the noise to move the mean by
+# at most 0.05 with 95% probability. Can we meet that target?
+# Under the continuous Laplace model, the tolerance below is the 95th
+# percentile of the absolute error. We can compute it before reading
+# any scores or drawing noise. The remaining 5% is `alpha`.
+
+# +
+sizes = (16, 64, 256)
+epsilons = (0.25, 0.5, 1.0)
+
+
+def calibrate_mean(size, epsilon):
+    input_domain = dp.vector_domain(
+        dp.atom_domain(bounds=(0.0, 1.0), nan=False), size=size
+    )
+    mean = dp.t.make_mean(input_domain, dp.symmetric_distance())
+
+    def private_mean_at_scale(scale):
+        return mean >> dp.m.then_laplace(scale=scale)
+
+    scale = dp.binary_search_param(private_mean_at_scale, d_in=2, d_out=epsilon)
+    private_mean = private_mean_at_scale(scale)
+    assert private_mean.check(2, epsilon)
+    return private_mean, scale
+
+
+confidence = 0.95
+target = 0.05
+for size in sizes:
+    _, scale = calibrate_mean(size, epsilon=0.5)
+    tolerance = dp.laplacian_scale_to_accuracy(scale=scale, alpha=1 - confidence)
+    print(
+        f"{size:3d} scores: tolerance = {tolerance:.4f}, meets target = {tolerance <= target}"
+    )
+# -
+
+# With 64 scores the tolerance is about 0.094, above our target.
+# With 256 scores it falls to about 0.023. The 95% refers to the noise
+# in one release of the mean of these scores. It says nothing about how
+# well this sample represents a larger population.
+#
+# ## Simulate the error
 #
 # Compare each noisy mean to the exact mean of the same fictional scores.
 # For continuous Laplace noise with calibrated scale `b`, the theoretical
@@ -45,26 +88,14 @@ dp.enable_features("contrib")
 # separate hypothetical release.
 
 # +
-sizes = (16, 64, 256)
-epsilons = (0.25, 0.5, 1.0)
 draws = 400
 results = []
 
 for size in sizes:
     scores = [(index % 13) / 12 for index in range(size)]
     exact_mean = fmean(scores)
-    input_domain = dp.vector_domain(
-        dp.atom_domain(bounds=(0.0, 1.0), nan=False), size=size
-    )
-    mean = dp.t.make_mean(input_domain, dp.symmetric_distance())
-
-    def private_mean_at_scale(scale, mean=mean):
-        return mean >> dp.m.then_laplace(scale=scale)
-
     for epsilon in epsilons:
-        scale = dp.binary_search_param(private_mean_at_scale, d_in=2, d_out=epsilon)
-        private_mean = private_mean_at_scale(scale)
-        assert private_mean.check(2, epsilon)
+        private_mean, scale = calibrate_mean(size, epsilon)
         observed_rmse = sqrt(
             fmean((private_mean(scores) - exact_mean) ** 2 for _ in range(draws))
         )
@@ -76,6 +107,10 @@ for size, epsilon, scale, theory, observed in results:
 # -
 
 # ## Read the results
+#
+# Look at the row for 64 scores and epsilon 0.5. The theoretical RMSE
+# is about 0.044. Although that is below 0.05, the 95% tolerance above
+# shows that this setting misses our target.
 #
 # At a fixed epsilon, more records reduce the effect of one replacement.
 # At a fixed size, a smaller epsilon requires more noise. Lines show the
