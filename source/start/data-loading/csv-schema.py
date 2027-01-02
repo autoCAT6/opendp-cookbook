@@ -16,10 +16,13 @@
 #
 # ## Declare and project the columns
 #
-# This invented CSV has a free-text note the query does not need. Declare
-# names and types in file order, then select only the columns required for
-# the query. The projection limits the fields passed to OpenDP. The CSV
-# itself still contains the note.
+# Suppose the next export puts the staff note before the minutes. A full
+# `schema` assigns types by position. If a note happens to be a number,
+# we could sum it as minutes without seeing a parsing error.
+#
+# Use `schema_overrides` to match types by column name. Turn off type
+# inference and check that the file has exactly the expected columns.
+# Only the district code and minutes go to OpenDP. The note stays in the CSV.
 
 # +
 from pathlib import Path
@@ -36,7 +39,7 @@ csv_schema = {
     "staff_note": pl.String,
 }
 fictional_csv = (
-    "district_code,minutes,staff_note\n007,15,example\n042,5,demo\n007,20,fixture\n"
+    "district_code,staff_note,minutes\n007,example,15\n042,demo,5\n007,fixture,20\n"
 )
 # -
 
@@ -56,7 +59,11 @@ with TemporaryDirectory() as folder:
     csv_path = Path(folder) / "visits.csv"
     csv_path.write_text(fictional_csv, encoding="utf-8")
 
-    visits = pl.scan_csv(csv_path, schema=csv_schema).select("district_code", "minutes")
+    rows = pl.scan_csv(csv_path, schema_overrides=csv_schema, infer_schema=False)
+    if set(rows.collect_schema().names()) != set(csv_schema):
+        raise ValueError("Expected the columns in the public file specification.")
+
+    visits = rows.select("district_code", "minutes")
     context = dp.Context.compositor(
         data=visits,
         privacy_unit=dp.unit_of(contributions=1),
